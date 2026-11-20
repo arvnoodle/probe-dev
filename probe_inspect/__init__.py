@@ -34,5 +34,5 @@ from .core import probe, probe_config, ProbeConfig, watch, model_summary, diff, 
 # Short alias — pb is the same function as probe, with all methods attached
 pb = probe
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = ["probe", "pb", "probe_config", "ProbeConfig", "watch", "model_summary", "diff", "hooks"]

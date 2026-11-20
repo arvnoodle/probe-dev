@@ -37,7 +37,12 @@ pb(config)
 import torch
 hidden = torch.randn(8, 128, 512, device="cuda")
 pb(hidden)
-# [train.py:18] hidden: float32 (8, 128, 512) 524.3K params | μ=-0.001 σ=1.002 ∈[-4.10, 3.89] — cuda:0
+# [train.py:18] hidden: float32 (8, 128, 512) 524.3K params | μ=-0.001 σ=1.002 rms=1.002 ∈[-4.10, 3.89] |x|max@[3, 17, 511] — cuda:0
+
+# Small tensors just show their values
+idx = torch.arange(0, 8, 2, dtype=torch.float64, device="cuda")
+pb(idx)
+# [train.py:22] idx: float64 (4) [0, 2, 4, 6] — cuda:0
 ```
 
 ## Works in Jupyter
@@ -80,6 +85,29 @@ pb(attention_weights)
 pb(gradient)
 # [model.py:87 | backward()] gradient: float32 (512, 512) 262.1K params | μ=0.03 σ=1.45 ∈[-8.2, 7.1] 3 NaN 1 Inf
 ```
+
+### Quick-glance extras (v1.2.0)
+```python
+pb(x)        # bf16 / fp16 work too — stats are computed on-device, only scalars hit the CPU
+# ... | μ=0.012 σ=0.98 rms=0.98 ∈[-6.1, 412.0] |x|max@[3, 17, 511] — cuda:0
+#   rms        → residual-stream scale; spot blow-up/collapse across layers
+#   |x|max@[…] → where the biggest |value| lives (outlier channel / bad token)
+
+pb(tiny)     # ≤ 8 elements → prints the actual values (probe_config.max_values)
+# tiny: float32 (3) [0.5, 1, 2] — cpu
+
+pb(mask)     # bool  → mask: bool (8, 128) 1.02K params | 73.0% True
+pb(ids)      # ints  → ids: int64 (8, 128) 1.02K params | unique=412 ∈[0, 50256]
+```
+
+Health flags appear only when something looks off:
+
+| Flag | Meaning |
+|------|---------|
+| `all zeros` / `constant` | dead layer, broadcast bug, masking bug |
+| `95% zeros` (red ≥ 90%, dim ≥ 10%) | dead ReLU/GELU, padding leak |
+| `|x|max near float16 max` | about to overflow |
+| `3 NaN` / `1 Inf` | as before |
 
 ### Multiple values
 ```python
@@ -171,6 +199,10 @@ probe_config.show_time = True       # Always show timestamps
 probe_config.color = False           # No ANSI colors (for log files)
 probe_config.show_stats = False      # Hide μ, σ, min, max
 probe_config.stat_fmt = ".2f"        # Fewer decimal places
+probe_config.max_values = 8          # Print values for tensors this small (0 = off)
+probe_config.show_rms = False        # Hide rms=
+probe_config.show_argmax = False     # Hide |x|max@[...]
+probe_config.show_health = False     # Hide zeros/constant/near-max flags
 probe_config.compact = True          # Force single-line output
 probe_config.enabled = False         # Silence everything
 probe_config.tag = "LAYER3"          # Persistent tag on all output
@@ -188,6 +220,10 @@ probe_config.output = open("run.log", "a")  # Log to file
 | `show_loc`     | `True`        | `[file.py:42 \| func()]`              |
 | `show_stats`   | `True`        | Tensor μ, σ, min, max                 |
 | `show_device`  | `True`        | Tensor device (cuda:0, cpu)            |
+| `max_values`   | `8`           | Show values for tensors with ≤ N elems |
+| `show_rms`     | `True`        | Tensor rms                             |
+| `show_argmax`  | `True`        | Location of largest \|value\|          |
+| `show_health`  | `True`        | zeros / constant / near-dtype-max flags |
 | `show_time`    | `False`       | Timestamp prefix                       |
 | `compact`      | `False`       | Force single-line for collections      |
 | `stat_fmt`     | `".4f"`       | Float format for tensor stats          |

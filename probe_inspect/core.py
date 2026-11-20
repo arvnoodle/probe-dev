@@ -196,41 +196,60 @@ def _is_tensor(val: Any) -> bool:
     )
 
 
+_DTYPE_MAX = {
+    "float16": 65504.0,
+    "bfloat16": 3.3895e38,
+    "float32": 3.4028e38,
+    "float64": 1.7977e308,
+}
+
+
+def _dtype_name(val: Any) -> str:
+    return str(val.dtype).replace("torch.", "").replace("numpy.", "").replace("tf.", "")
+
+
+def _fmt_count(numel: int) -> str:
+    if numel >= 1_000_000_000:
+        return f"{numel / 1e9:.2f}B"
+    if numel >= 1_000_000:
+        return f"{numel / 1e6:.2f}M"
+    if numel >= 1_000:
+        return f"{numel / 1e3:.1f}K"
+    return str(numel)
+
+
 def _tensor_summary(val: Any, c, show_stats: bool, show_device: bool, stat_fmt: str) -> str:
-    """One-line tensor summary: dtype shape params | stats — device."""
+    """One-line tensor summary: dtype shape [values | params stats] — device."""
+    cfg = probe_config
     parts = []
 
-    # dtype
-    dtype_str = str(val.dtype).replace("torch.", "").replace("numpy.", "").replace("tf.", "")
+    dtype_str = _dtype_name(val)
     parts.append(f"{c.DTYPE}{dtype_str}{c.RESET}")
 
-    # shape
     shape = tuple(val.shape)
     shape_str = f"({', '.join(str(d) for d in shape)})" if shape else "(scalar)"
     parts.append(f"{c.SHAPE}{shape_str}{c.RESET}")
 
-    # numel
     numel = 1
     for d in shape:
         numel *= d
-    if numel > 1:
-        if numel >= 1_000_000_000:
-            n = f"{numel / 1e9:.2f}B"
-        elif numel >= 1_000_000:
-            n = f"{numel / 1e6:.2f}M"
-        elif numel >= 1_000:
-            n = f"{numel / 1e3:.1f}K"
-        else:
-            n = str(numel)
-        parts.append(f"{c.DIM}{n} params{c.RESET}")
+    small = numel <= cfg.max_values
 
-    # stats
-    if show_stats and numel > 0:
-        stat_str = _compute_stats(val, stat_fmt, c)
+    # small tensors show their values instead of a count
+    if numel > 1 and not small:
+        parts.append(f"{c.DIM}{_fmt_count(numel)} params{c.RESET}")
+
+    if numel > 0 and (show_stats or small):
+        stat_str = _compute_stats(
+            val, stat_fmt, c,
+            max_values=cfg.max_values,
+            show_summary=show_stats,
+            show_argmax=cfg.show_argmax,
+        )
         if stat_str:
-            parts.append(f"{c.SEP}|{c.RESET} {stat_str}")
+            sep = "" if small else f"{c.SEP}|{c.RESET} "
+            parts.append(f"{sep}{stat_str}")
 
-    # device
     if show_device and hasattr(val, "device"):
         dev = str(val.device)
         if dev and dev != "cpu":
@@ -241,56 +260,215 @@ def _tensor_summary(val: Any, c, show_stats: bool, show_device: bool, stat_fmt: 
     return " ".join(parts)
 
 
-def _compute_stats(val: Any, fmt: str, c) -> Optional[str]:
-    """Compute μ, σ, min, max and flag NaN/Inf."""
+# ─── Stats gathering ─────────────────────────────────────────────────────────
+#
+# Both paths return a dict:
+#   n, kind ("float" | "int" | "bool"), values (only if n <= max_values)
+#   float: nan, inf, all_bad, mean, std, rms, min, max, zeros, absmax, argmax
+#   int:   min, max, unique
+#   bool:  true_frac
+
+def _is_torch(val: Any) -> bool:
+    return type(val).__module__.split(".")[0] == "torch"
+
+
+def _unravel(flat: int, shape: tuple) -> tuple:
+    idx = []
+    for d in reversed(shape):
+        idx.append(flat % d)
+        flat //= d
+    return tuple(reversed(idx))
+
+
+def _torch_stats(t, max_values: int) -> Optional[dict]:
+    """Stats computed on the tensor's own device; only scalars cross to host.
+    Works for bf16/fp16 (numpy has no bfloat16)."""
+    import torch
+
+    t = t.detach()
+    n = t.numel()
+    if n == 0:
+        return None
+    st: dict = {"n": n}
+    if n <= max_values:
+        st["values"] = t.cpu().tolist()
+
+    if t.dtype == torch.bool:
+        st["kind"] = "bool"
+        st["true_frac"] = t.float().mean().item()
+        return st
+
+    if not t.is_floating_point() and not t.is_complex():
+        st["kind"] = "int"
+        mn, mx = torch.stack([t.min(), t.max()]).tolist()
+        st.update(min=int(mn), max=int(mx), unique=int(torch.unique(t).numel()))
+        return st
+
+    if t.is_complex():
+        t = t.abs()  # magnitude stats
+    x = t.double() if t.dtype == torch.float64 else t.float()
+    finite = torch.isfinite(x)
+    zero = torch.zeros((), dtype=x.dtype, device=x.device)
+    inf_t = torch.full((), float("inf"), dtype=x.dtype, device=x.device)
+
+    n_finite = finite.sum()
+    cnt = n_finite.clamp(min=1).to(x.dtype)
+    xs = torch.where(finite, x, zero)
+    mean = xs.sum() / cnt
+    var = torch.where(finite, (x - mean) ** 2, zero).sum() / cnt
+    rms = torch.sqrt((xs * xs).sum() / cnt)
+    mn = torch.where(finite, x, inf_t).min()
+    mx = torch.where(finite, x, -inf_t).max()
+    a = torch.where(finite, x.abs(), -torch.ones((), dtype=x.dtype, device=x.device))
+    flat = a.reshape(-1).argmax()
+    absmax = a.reshape(-1)[flat]
+
+    ints = torch.stack([
+        torch.isnan(x).sum(), torch.isinf(x).sum(), n_finite, (x == 0).sum(), flat,
+    ]).tolist()
+    floats = torch.stack([mean, var.sqrt(), rms, mn, mx, absmax]).tolist()
+
+    n_nan, n_inf, n_fin, n_zero, flat_i = (int(v) for v in ints)
+    st.update(kind="float", nan=n_nan, inf=n_inf, all_bad=(n_fin == 0))
+    if n_fin:
+        st.update(
+            mean=floats[0], std=floats[1], rms=floats[2], min=floats[3], max=floats[4],
+            absmax=floats[5], zeros=n_zero / n, argmax=_unravel(flat_i, tuple(x.shape)),
+        )
+    return st
+
+
+def _numpy_stats(arr, max_values: int) -> Optional[dict]:
+    import numpy as np
+
+    arr = np.asarray(arr)
+    n = int(arr.size)
+    if n == 0:
+        return None
+    st: dict = {"n": n}
+    if n <= max_values:
+        st["values"] = arr.tolist()
+
+    if arr.dtype == np.bool_:
+        st["kind"] = "bool"
+        st["true_frac"] = float(arr.mean())
+        return st
+
+    if np.issubdtype(arr.dtype, np.integer):
+        st["kind"] = "int"
+        st.update(min=int(arr.min()), max=int(arr.max()), unique=int(np.unique(arr).size))
+        return st
+
+    if np.iscomplexobj(arr):
+        arr = np.abs(arr)  # magnitude stats
+    x = arr.astype(np.float64)
+    finite = np.isfinite(x)
+    n_fin = int(finite.sum())
+    st.update(
+        kind="float",
+        nan=int(np.isnan(x).sum()),
+        inf=int(np.isinf(x).sum()),
+        all_bad=(n_fin == 0),
+    )
+    if n_fin:
+        f = x[finite]
+        a = np.where(finite, np.abs(x), -1.0)
+        flat = int(a.argmax())
+        st.update(
+            mean=float(f.mean()), std=float(f.std()), rms=float(np.sqrt((f * f).mean())),
+            min=float(f.min()), max=float(f.max()),
+            absmax=float(a.reshape(-1)[flat]), zeros=float((x == 0).sum()) / n,
+            argmax=tuple(int(i) for i in np.unravel_index(flat, x.shape)),
+        )
+    return st
+
+
+def _gather_stats(val: Any, max_values: int) -> Optional[dict]:
+    if _is_torch(val):
+        return _torch_stats(val, max_values)
+    return _numpy_stats(_to_numpy(val), max_values)
+
+
+def _fmt_values(v) -> str:
+    if isinstance(v, list):
+        return "[" + ", ".join(_fmt_values(x) for x in v) + "]"
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, float):
+        return f"{v:.4g}"
+    return str(v)
+
+
+def _compute_stats(
+    val: Any, fmt: str, c, *,
+    max_values: int = 0,
+    show_summary: bool = True,
+    show_argmax: bool = False,
+    health: bool = True,
+) -> Optional[str]:
+    """Format values (small tensors) or μ/σ/rms/range, plus health flags."""
+    cfg = probe_config
     try:
-        import numpy as np
-
-        v = val
-        if hasattr(v, "detach"):
-            v = v.detach()
-        if hasattr(v, "cpu"):
-            v = v.cpu()
-        if hasattr(v, "numpy"):
-            try:
-                v = v.numpy()
-            except Exception:
-                pass
-        elif hasattr(v, "asnumpy"):
-            v = v.asnumpy()
-
-        arr = np.asarray(v)
-        if arr.size == 0:
-            return None
-
-        # Cast to float for stats
-        if not np.issubdtype(arr.dtype, np.floating):
-            arr = arr.astype(np.float64)
-
-        nan_count = int(np.isnan(arr).sum())
-        inf_count = int(np.isinf(arr).sum())
-        finite = arr[np.isfinite(arr)]
-
-        if finite.size == 0:
-            return f"{c.WARN}all NaN/Inf!{c.RESET}"
-
-        mean = float(finite.mean())
-        std = float(finite.std())
-        vmin = float(finite.min())
-        vmax = float(finite.max())
-
-        s = f"{c.STAT}μ={mean:{fmt}} σ={std:{fmt}} ∈[{vmin:{fmt}}, {vmax:{fmt}}]{c.RESET}"
-        warnings = []
-        if nan_count > 0:
-            warnings.append(f"{c.WARN}{nan_count} NaN{c.RESET}")
-        if inf_count > 0:
-            warnings.append(f"{c.WARN}{inf_count} Inf{c.RESET}")
-        if warnings:
-            s += " " + " ".join(warnings)
-        return s
-
+        st = _gather_stats(val, max_values)
     except Exception:
         return None
+    if st is None:
+        return None
+
+    parts = []
+    small = "values" in st
+    if small:
+        parts.append(f"{c.VAL}{_fmt_values(st['values'])}{c.RESET}")
+
+    kind = st["kind"]
+    if kind == "bool":
+        if not small and show_summary:
+            parts.append(f"{c.STAT}{st['true_frac'] * 100:.1f}% True{c.RESET}")
+        return " ".join(parts) or None
+
+    if kind == "int":
+        if not small and show_summary:
+            parts.append(f"{c.STAT}unique={st['unique']} ∈[{st['min']}, {st['max']}]{c.RESET}")
+        return " ".join(parts) or None
+
+    # float
+    if st["all_bad"]:
+        parts.append(f"{c.WARN}all NaN/Inf!{c.RESET}")
+        return " ".join(parts)
+
+    if not small and show_summary:
+        rms = f" rms={st['rms']:{fmt}}" if cfg.show_rms else ""
+        s = (
+            f"{c.STAT}μ={st['mean']:{fmt}} σ={st['std']:{fmt}}{rms} "
+            f"∈[{st['min']:{fmt}}, {st['max']:{fmt}}]{c.RESET}"
+        )
+        if show_argmax and st["argmax"]:
+            idx = ", ".join(str(i) for i in st["argmax"])
+            s += f" {c.DIM}|x|max@[{idx}]{c.RESET}"
+        parts.append(s)
+
+    warnings = []
+    if health and cfg.show_health and show_summary:
+        if not small:
+            z = st["zeros"]
+            if z == 1.0:
+                warnings.append(f"{c.WARN}all zeros{c.RESET}")
+            elif st["std"] == 0.0 and st["n"] > 1:
+                warnings.append(f"{c.WARN}constant{c.RESET}")
+            elif z >= 0.9:
+                warnings.append(f"{c.WARN}{z * 100:.0f}% zeros{c.RESET}")
+            elif z >= 0.1:
+                warnings.append(f"{c.DIM}{z * 100:.0f}% zeros{c.RESET}")
+        dname = _dtype_name(val)
+        lim = _DTYPE_MAX.get(dname)
+        if lim and st["absmax"] >= 0.5 * lim:
+            warnings.append(f"{c.WARN}|x|max near {dname} max{c.RESET}")
+    if st["nan"] > 0:
+        warnings.append(f"{c.WARN}{st['nan']} NaN{c.RESET}")
+    if st["inf"] > 0:
+        warnings.append(f"{c.WARN}{st['inf']} Inf{c.RESET}")
+    parts.extend(warnings)
+    return " ".join(parts) or None
 
 
 # ─── Value Formatting (non-tensor) ──────────────────────────────────────────
@@ -370,6 +548,10 @@ class ProbeConfig:
     show_time: bool = False
     compact: bool = False
     stat_fmt: str = ".4f"
+    max_values: int = 8           # tensors with <= this many elements print their values
+    show_rms: bool = True         # add rms= to tensor stats
+    show_argmax: bool = True      # add |x|max@[i, j, ...] location
+    show_health: bool = True      # flag all-zeros / constant / mostly-zeros / near dtype max
     time_fmt: str = "%H:%M:%S.%f"
     output: TextIO = field(default_factory=lambda: sys.stderr)
     prefix: str = ""
@@ -641,7 +823,7 @@ def model_summary(model, tag: str = "MODEL") -> None:
 
         stat_str = ""
         if cfg.show_stats:
-            stat_result = _compute_stats(param, cfg.stat_fmt, c)
+            stat_result = _compute_stats(param, cfg.stat_fmt, c, health=False)
             if stat_result:
                 stat_str = f" {c.SEP}|{c.RESET} {stat_result}"
 
@@ -754,6 +936,8 @@ def _to_numpy(val):
         v = v.detach()
     if hasattr(v, "cpu"):
         v = v.cpu()
+    if _is_torch(v) and str(v.dtype) in ("torch.bfloat16",):
+        v = v.float()  # numpy has no bfloat16
     if hasattr(v, "numpy"):
         try:
             return v.numpy()

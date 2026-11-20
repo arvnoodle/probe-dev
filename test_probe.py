@@ -224,7 +224,7 @@ class TestConfig:
         assert ":" in out.split("[")[0]  # time before location
 
     def test_stat_fmt(self, _capture_to_buffer):
-        x = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        x = np.array([1.0, 2.0, 3.0] * 4, dtype=np.float32)  # > max_values, so stats print
         probe(x, stat_fmt=".2f")
         out = last_line(_capture_to_buffer)
         # With .2f, mean of [1,2,3] = 2.00
@@ -443,3 +443,192 @@ class TestDiff:
         monkeypatch.setattr(probe_config, "enabled", False)
         probe.diff(np.zeros(4), np.ones(4))
         assert _capture_to_buffer.getvalue() == ""
+
+# ─── v1.2.0: quick-glance additions ──────────────────────────────────────────
+
+class TestSmallValues:
+    def test_small_tensor_shows_values(self, _capture_to_buffer):
+        probe(np.arange(0, 8, 2, dtype=np.float64))
+        out = last_line(_capture_to_buffer)
+        assert "[0, 2, 4, 6]" in out
+        assert "μ=" not in out
+        assert "params" not in out
+
+    def test_small_2d_nested(self, _capture_to_buffer):
+        probe(np.array([[1.5, 2.0], [3.0, 4.0]]))
+        assert "[[1.5, 2], [3, 4]]" in last_line(_capture_to_buffer)
+
+    def test_above_threshold_shows_stats(self, _capture_to_buffer):
+        probe(np.arange(9, dtype=np.float32))
+        out = last_line(_capture_to_buffer)
+        assert "μ=" in out
+        assert "[0, 1, 2" not in out
+
+    def test_threshold_configurable(self, _capture_to_buffer, monkeypatch):
+        monkeypatch.setattr(probe_config, "max_values", 0)
+        probe(np.array([1.0, 2.0, 3.0]))
+        assert "μ=" in last_line(_capture_to_buffer)
+
+    def test_small_keeps_nan_flag(self, _capture_to_buffer):
+        probe(np.array([1.0, float("nan")]))
+        out = last_line(_capture_to_buffer)
+        assert "nan" in out
+        assert "1 NaN" in out
+
+    def test_small_int_and_bool(self, _capture_to_buffer):
+        probe(np.array([3, 1, 2]))
+        assert "[3, 1, 2]" in last_line(_capture_to_buffer)
+        probe(np.array([True, False]))
+        assert "[True, False]" in last_line(_capture_to_buffer)
+
+
+class TestRmsAndArgmax:
+    def test_rms(self, _capture_to_buffer):
+        probe(np.full(16, -2.0, dtype=np.float32) * np.tile([1, -1], 8))
+        out = last_line(_capture_to_buffer)
+        assert "rms=2.0000" in out
+        assert "μ=0.0000" in out
+
+    def test_rms_off(self, _capture_to_buffer, monkeypatch):
+        monkeypatch.setattr(probe_config, "show_rms", False)
+        probe(np.random.randn(32))
+        assert "rms=" not in last_line(_capture_to_buffer)
+
+    def test_argmax_location(self, _capture_to_buffer):
+        x = np.zeros((4, 8, 16), dtype=np.float32) + 0.1
+        x[2, 5, 11] = -40.0
+        probe(x)
+        assert "|x|max@[2, 5, 11]" in last_line(_capture_to_buffer)
+
+    def test_argmax_ignores_nan(self, _capture_to_buffer):
+        x = np.ones(20)
+        x[3] = float("nan")
+        x[7] = 9.0
+        probe(x)
+        assert "|x|max@[7]" in last_line(_capture_to_buffer)
+
+
+class TestHealthFlags:
+    def test_all_zeros(self, _capture_to_buffer):
+        probe(np.zeros((4, 16)))
+        assert "all zeros" in last_line(_capture_to_buffer)
+
+    def test_constant(self, _capture_to_buffer):
+        probe(np.ones((4, 16)))
+        assert "constant" in last_line(_capture_to_buffer)
+
+    def test_mostly_zeros(self, _capture_to_buffer):
+        x = np.zeros(100)
+        x[:5] = np.arange(1, 6)
+        probe(x)
+        assert "95% zeros" in last_line(_capture_to_buffer)
+
+    def test_some_zeros(self, _capture_to_buffer):
+        x = np.random.randn(100) + 10
+        x[:30] = 0
+        probe(x)
+        assert "30% zeros" in last_line(_capture_to_buffer)
+
+    def test_healthy_has_no_flags(self, _capture_to_buffer):
+        probe(np.random.randn(1000) + 0.5)
+        out = last_line(_capture_to_buffer)
+        assert "zeros" not in out
+        assert "constant" not in out
+        assert "near" not in out
+
+    def test_near_fp16_max(self, _capture_to_buffer):
+        x = np.random.randn(64).astype(np.float16)
+        x[0] = 60000
+        probe(x)
+        assert "near float16 max" in last_line(_capture_to_buffer)
+
+    def test_health_off(self, _capture_to_buffer, monkeypatch):
+        monkeypatch.setattr(probe_config, "show_health", False)
+        probe(np.zeros((4, 16)))
+        assert "all zeros" not in last_line(_capture_to_buffer)
+
+
+class TestIntBoolSummary:
+    def test_bool_mask(self, _capture_to_buffer):
+        m = np.zeros(100, dtype=bool)
+        m[:73] = True
+        probe(m)
+        out = last_line(_capture_to_buffer)
+        assert "73.0% True" in out
+        assert "μ=" not in out
+
+    def test_int_tokens(self, _capture_to_buffer):
+        ids = np.array([5, 5, 7, 50256, 0] * 10)
+        probe(ids)
+        out = last_line(_capture_to_buffer)
+        assert "unique=4" in out
+        assert "∈[0, 50256]" in out
+        assert "μ=" not in out
+
+
+try:
+    import torch  # noqa: F811
+except ImportError:  # pragma: no cover
+    torch = None
+
+needs_torch = pytest.mark.skipif(torch is None, reason="torch not installed")
+
+
+@needs_torch
+class TestTorch:
+    def test_bf16_stats(self, _capture_to_buffer):
+        x = torch.randn(64, 32).to(torch.bfloat16)
+        probe(x)
+        out = last_line(_capture_to_buffer)
+        assert "bfloat16" in out
+        assert "μ=" in out
+        assert "rms=" in out
+
+    def test_bf16_small_values(self, _capture_to_buffer):
+        probe(torch.tensor([1.0, 2.0], dtype=torch.bfloat16))
+        assert "[1, 2]" in last_line(_capture_to_buffer)
+
+    def test_fp16_nan_inf(self, _capture_to_buffer):
+        x = torch.randn(32).half()
+        x[0] = float("nan")
+        x[1] = float("inf")
+        probe(x)
+        out = last_line(_capture_to_buffer)
+        assert "1 NaN" in out
+        assert "1 Inf" in out
+
+    def test_torch_matches_numpy(self, _capture_to_buffer):
+        a = np.random.randn(10, 20)
+        probe(a)
+        np_line = re.search(r"μ=[^—]*", last_line(_capture_to_buffer)).group().strip()
+        probe(torch.from_numpy(a))
+        t_line = re.search(r"μ=[^—]*", last_line(_capture_to_buffer)).group().strip()
+        assert np_line == t_line
+
+    def test_argmax(self, _capture_to_buffer):
+        x = torch.zeros(2, 3, 4) + 0.5
+        x[1, 2, 3] = 100
+        probe(x)
+        assert "|x|max@[1, 2, 3]" in last_line(_capture_to_buffer)
+
+    def test_requires_grad(self, _capture_to_buffer):
+        w = torch.randn(16, 16, requires_grad=True)
+        probe(w * 2)
+        assert "μ=" in last_line(_capture_to_buffer)
+
+    def test_bool_and_int(self, _capture_to_buffer):
+        probe(torch.arange(100) < 25)
+        assert "25.0% True" in last_line(_capture_to_buffer)
+        probe(torch.tensor([3, 3, 9] * 5))
+        assert "unique=2 ∈[3, 9]" in last_line(_capture_to_buffer)
+
+    def test_diff_bf16(self, _capture_to_buffer):
+        a = torch.randn(32).to(torch.bfloat16)
+        probe.diff(a, a.clone())
+        assert "identical" in _capture_to_buffer.getvalue()
+
+    def test_rope_example(self, _capture_to_buffer):
+        idx = torch.arange(0, 8, 2, dtype=torch.float64)
+        pb(idx)
+        out = last_line(_capture_to_buffer)
+        assert "idx: float64 (4) [0, 2, 4, 6]" in out
