@@ -38,6 +38,7 @@ import torch
 hidden = torch.randn(8, 128, 512, device="cuda")
 pb(hidden)
 # [train.py:18] hidden: float32 (8, 128, 512) 524.3K params | μ=-0.001 σ=1.002 rms=1.002 ∈[-4.10, 3.89] |x|max@[3, 17, 511] — cuda:0
+#   ↳ [0.3124, -1.207, 0.0451, ..., 0.8812, -0.4436, 1.193]   (first 10 ... last 10 values)
 
 # Small tensors just show their values
 idx = torch.arange(0, 8, 2, dtype=torch.float64, device="cuda")
@@ -99,6 +100,19 @@ pb(tiny)     # ≤ 8 elements → prints the actual values (probe_config.max_val
 pb(mask)     # bool  → mask: bool (8, 128) 1.02K params | 73.0% True
 pb(ids)      # ints  → ids: int64 (8, 128) 1.02K params | unique=412 ∈[0, 50256]
 ```
+
+### First / last values (v1.3.0)
+Tensors too big to print in full get a second line with their first 10 and last 10 values (flattened, row-major), so you can see real numbers, not just stats:
+```python
+pb(x32)
+# [Cell 10 L12 | forward()] x32: float32 (1, 5, 64) 320 params | μ=0.0447 σ=9.2347 rms=9.2348 ∈[-26.1332, 34.1050] |x|max@[0, 0, 59] — cpu
+#   ↳ [-11.26, -11.52, -2.506, -4.339, 8.487, 6.92, -3.16, -21.15, 3.223, -12.63, ..., -1.166, -10.17, -11.98, 4.784, -12.3, -13.7, 15.44, -0.3321, -4.186, -2.556]
+
+pb(x, preview=3)              # per call: first/last 3
+pb(x, preview=0)              # per call: off
+probe_config.preview = 0      # globally off
+```
+If a tensor has ≤ 2×`preview` values, the `↳` line shows all of them in their real shape. Only 2×`preview` values are copied to the host (bf16/fp16 work too).
 
 Health flags appear only when something looks off:
 
@@ -200,6 +214,7 @@ probe_config.color = False           # No ANSI colors (for log files)
 probe_config.show_stats = False      # Hide μ, σ, min, max
 probe_config.stat_fmt = ".2f"        # Fewer decimal places
 probe_config.max_values = 8          # Print values for tensors this small (0 = off)
+probe_config.preview = 10            # First/last N values on a ↳ line for bigger tensors (0 = off)
 probe_config.show_rms = False        # Hide rms=
 probe_config.show_argmax = False     # Hide |x|max@[...]
 probe_config.show_health = False     # Hide zeros/constant/near-max flags
@@ -221,6 +236,7 @@ probe_config.output = open("run.log", "a")  # Log to file
 | `show_stats`   | `True`        | Tensor μ, σ, min, max                 |
 | `show_device`  | `True`        | Tensor device (cuda:0, cpu)            |
 | `max_values`   | `8`           | Show values for tensors with ≤ N elems |
+| `preview`      | `10`          | First/last N values for bigger tensors (0 = off) |
 | `show_rms`     | `True`        | Tensor rms                             |
 | `show_argmax`  | `True`        | Location of largest \|value\|          |
 | `show_health`  | `True`        | zeros / constant / near-dtype-max flags |

@@ -18,8 +18,17 @@ def _capture_to_buffer(monkeypatch):
     yield buf
 
 
+def _lines(buf: io.StringIO) -> list[str]:
+    return buf.getvalue().strip().split("\n")
+
+
 def last_line(buf: io.StringIO) -> str:
-    return buf.getvalue().strip().split("\n")[-1]
+    """Last summary line — skips the ↳ value-preview line under big tensors."""
+    return [l for l in _lines(buf) if not l.lstrip().startswith("↳")][-1]
+
+
+def preview_line(buf: io.StringIO) -> str:
+    return [l for l in _lines(buf) if l.lstrip().startswith("↳")][-1]
 
 
 # ─── Basic Values ────────────────────────────────────────────────────────────
@@ -632,3 +641,86 @@ class TestTorch:
         pb(idx)
         out = last_line(_capture_to_buffer)
         assert "idx: float64 (4) [0, 2, 4, 6]" in out
+
+    def test_preview_head_tail(self, _capture_to_buffer):
+        probe(torch.arange(320, dtype=torch.float32).reshape(1, 5, 64))
+        assert preview_line(_capture_to_buffer).strip() == (
+            "↳ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, ..., "
+            "310, 311, 312, 313, 314, 315, 316, 317, 318, 319]"
+        )
+
+    def test_preview_bf16_noncontiguous(self, _capture_to_buffer):
+        x = torch.arange(64, dtype=torch.float32).reshape(8, 8).t().to(torch.bfloat16)
+        probe(x, preview=2)
+        assert preview_line(_capture_to_buffer).strip() == "↳ [0, 8, ..., 55, 63]"
+
+
+# ─── v1.3.0: first/last value preview ────────────────────────────────────────
+
+class TestPreview:
+    def test_head_and_tail(self, _capture_to_buffer):
+        probe(np.arange(320, dtype=np.float32).reshape(1, 5, 64))
+        out = _capture_to_buffer.getvalue()
+        lines = out.strip().split("\n")
+        assert len(lines) == 2
+        assert "320 params" in lines[0] and "μ=" in lines[0]
+        assert lines[1] == (
+            "  ↳ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, ..., "
+            "310, 311, 312, 313, 314, 315, 316, 317, 318, 319]"
+        )
+
+    def test_few_values_shows_all_nested(self, _capture_to_buffer):
+        probe(np.arange(12).reshape(3, 4))  # 8 < 12 <= 20 → all values, no ellipsis
+        assert preview_line(_capture_to_buffer).strip() == (
+            "↳ [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]]"
+        )
+
+    def test_small_tensor_has_no_preview(self, _capture_to_buffer):
+        probe(np.arange(4.0))
+        assert "↳" not in _capture_to_buffer.getvalue()
+
+    def test_float_formatting(self, _capture_to_buffer):
+        x = np.full(100, 0.123456789)
+        x[-1] = float("nan")
+        probe(x, preview=2)
+        assert preview_line(_capture_to_buffer).strip() == "↳ [0.1235, 0.1235, ..., 0.1235, nan]"
+
+    def test_per_call_count(self, _capture_to_buffer):
+        probe(np.arange(100), preview=3)
+        assert preview_line(_capture_to_buffer).strip() == "↳ [0, 1, 2, ..., 97, 98, 99]"
+
+    def test_preview_kwarg_not_a_name(self, _capture_to_buffer):
+        probe(np.arange(100), 42, preview=3)
+        out = _capture_to_buffer.getvalue()
+        assert "preview=" not in out
+        assert "42 = 42" in out
+
+    def test_off_per_call(self, _capture_to_buffer):
+        probe(np.arange(100), preview=0)
+        assert "↳" not in _capture_to_buffer.getvalue()
+
+    def test_off_globally(self, _capture_to_buffer, monkeypatch):
+        monkeypatch.setattr(probe_config, "preview", 0)
+        probe(np.arange(100))
+        assert "↳" not in _capture_to_buffer.getvalue()
+
+    def test_multi_value_indented(self, _capture_to_buffer):
+        probe(np.arange(100), np.arange(50), preview=1)
+        lines = _capture_to_buffer.getvalue().strip().split("\n")
+        assert lines[1].startswith("  ") and "(100)" in lines[1]
+        assert lines[2] == "    ↳ [0, ..., 99]"
+        assert lines[4] == "    ↳ [0, ..., 49]"
+
+    def test_watch_return_has_preview(self, _capture_to_buffer):
+        @probe.watch
+        def double(x):
+            return x * 2
+
+        double(np.arange(100))
+        assert preview_line(_capture_to_buffer).strip().startswith("↳ [0, 2, 4")
+
+    def test_bool_preview(self, _capture_to_buffer):
+        m = np.zeros(100, dtype=bool)
+        m[:2] = True
+        probe(m, preview=3)
+        assert preview_line(_capture_to_buffer).strip() == "↳ [True, True, False, ..., False, False, False]"

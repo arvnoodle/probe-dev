@@ -176,6 +176,7 @@ def _extract_arg_names(source_line: str) -> list[str]:
     _probe_kwargs = {
         "tag", "show_time", "color", "compact", "show_type", "show_name",
         "show_loc", "show_stats", "show_device", "stat_fmt", "prefix", "output",
+        "preview",
     }
     return [
         a for a in raw
@@ -218,9 +219,17 @@ def _fmt_count(numel: int) -> str:
     return str(numel)
 
 
-def _tensor_summary(val: Any, c, show_stats: bool, show_device: bool, stat_fmt: str) -> str:
-    """One-line tensor summary: dtype shape [values | params stats] — device."""
+def _tensor_summary(
+    val: Any, c, show_stats: bool, show_device: bool, stat_fmt: str,
+    preview: Optional[int] = None,
+) -> str:
+    """Tensor summary: dtype shape [values | params stats] — device.
+
+    Tensors too big to print in full get a second, indented line with their
+    first/last `preview` values in flat (row-major) order.
+    """
     cfg = probe_config
+    k = cfg.preview if preview is None else preview
     parts = []
 
     dtype_str = _dtype_name(val)
@@ -257,7 +266,49 @@ def _tensor_summary(val: Any, c, show_stats: bool, show_device: bool, stat_fmt: 
         elif dev == "cpu":
             parts.append(f"{c.SEP}—{c.RESET} {c.DIM}cpu{c.RESET}")
 
-    return " ".join(parts)
+    line = " ".join(parts)
+    if k > 0 and numel > 0 and not small:
+        prev = _preview_str(val, k, c)
+        if prev:
+            line += f"\n  {c.DIM}↳{c.RESET} {prev}"
+    return line
+
+
+def _preview_values(val: Any, k: int) -> tuple:
+    """First/last k values in flat order → (head, tail).
+    If there are <= 2k values, returns (all values, nested by shape, None)."""
+    if _is_torch(val):
+        import torch
+        t = val.detach()
+        if t.numel() <= 2 * k:
+            return t.cpu().tolist(), None
+        flat = t.reshape(-1)
+        both = torch.cat([flat[:k], flat[-k:]]).cpu().tolist()  # one transfer
+        return both[:k], both[k:]
+
+    import numpy as np
+    arr = np.asarray(_to_numpy(val))
+    if arr.size <= 2 * k:
+        return arr.tolist(), None
+    flat = arr.reshape(-1)
+    return flat[:k].tolist(), flat[-k:].tolist()
+
+
+def _preview_str(val: Any, k: int, c) -> Optional[str]:
+    try:
+        head, tail = _preview_values(val, k)
+    except Exception:
+        return None
+    if tail is None:
+        return f"{c.VAL}{_fmt_values(head)}{c.RESET}"
+    h = ", ".join(_fmt_values(v) for v in head)
+    t = ", ".join(_fmt_values(v) for v in tail)
+    return f"{c.VAL}[{h}{c.RESET}{c.DIM}, ..., {c.RESET}{c.VAL}{t}]{c.RESET}"
+
+
+def _indent_cont(s: str, pad: str = "  ") -> str:
+    """Indent continuation lines (e.g. the ↳ preview) under a nested entry."""
+    return s.replace("\n", "\n" + pad)
 
 
 # ─── Stats gathering ─────────────────────────────────────────────────────────
@@ -394,7 +445,7 @@ def _fmt_values(v) -> str:
         return "[" + ", ".join(_fmt_values(x) for x in v) + "]"
     if isinstance(v, bool):
         return str(v)
-    if isinstance(v, float):
+    if isinstance(v, (float, complex)):
         return f"{v:.4g}"
     return str(v)
 
@@ -549,7 +600,8 @@ class ProbeConfig:
     compact: bool = False
     stat_fmt: str = ".4f"
     max_values: int = 8           # tensors with <= this many elements print their values
-    show_rms: bool = True         # add rms= to tensor stats
+    preview: int = 10             # bigger tensors: show first/last N values on a ↳ line (0 = off)
+    show_rms: bool = True        # add rms= to tensor stats
     show_argmax: bool = True      # add |x|max@[i, j, ...] location
     show_health: bool = True      # flag all-zeros / constant / mostly-zeros / near dtype max
     time_fmt: str = "%H:%M:%S.%f"
@@ -578,6 +630,7 @@ def probe(
     stat_fmt: Optional[str] = None,
     prefix: Optional[str] = None,
     output: Optional[TextIO] = None,
+    preview: Optional[int] = None,
     _stack_depth: int = 2,
 ) -> Any:
     """
@@ -601,6 +654,7 @@ def probe(
         stat_fmt:     Float format for stats (default ".4f").
         prefix:       Custom string prefix.
         output:       Output stream (default stderr).
+        preview:      First/last N tensor values to show (default 10, 0 = off).
 
     Returns:
         The original value (single arg) or tuple (multiple args).
@@ -658,7 +712,7 @@ def probe(
         name = arg_names[i] if i < len(arg_names) else None
 
         if _is_tensor(val):
-            summary = _tensor_summary(val, c, _show_stat, _show_dev, _stat_fmt)
+            summary = _tensor_summary(val, c, _show_stat, _show_dev, _stat_fmt, preview)
             if _show_name and name:
                 entry = f"{c.NAME}{name}{c.RESET}{c.SEP}:{c.RESET} {summary}"
             else:
@@ -679,7 +733,7 @@ def probe(
     elif _compact:
         body = f"{c.SEP}, {c.RESET}".join(entries)
     else:
-        body = "\n" + "\n".join(f"  {e}" for e in entries)
+        body = "\n" + "\n".join(f"  {_indent_cont(e)}" for e in entries)
 
     line = f"{time_str}{pfx}{loc_str} {body}" if loc_str else f"{time_str}{pfx}{body}"
 
@@ -751,7 +805,7 @@ def watch(fn=None, *, tag: Optional[str] = None, show_args: bool = True, show_re
                             parts.append(f"[{j}]{c.SEP}:{c.RESET} {s}")
                         else:
                             parts.append(f"[{j}]{c.SEP}={c.RESET}{c.VAL}{repr(r)[:60]}{c.RESET}")
-                    ret_str = f"{c.NAME}return{c.RESET}\n" + "\n".join(f"  {p}" for p in parts)
+                    ret_str = f"{c.NAME}return{c.RESET}\n" + "\n".join(f"  {_indent_cont(p)}" for p in parts)
                 else:
                     ret_str = f"{c.NAME}return{c.RESET} {c.SEP}={c.RESET} {c.VAL}{repr(result)[:120]}{c.RESET}  {c.DIM}({type(result).__name__}){c.RESET}"
 
