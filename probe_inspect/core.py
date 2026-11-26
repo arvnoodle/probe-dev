@@ -13,7 +13,7 @@ import inspect
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import Any, Optional, TextIO
 
@@ -60,74 +60,115 @@ _NO = _NoColor()
 
 # ─── Environment Detection ──────────────────────────────────────────────────
 
-def _in_jupyter() -> bool:
+def _ipython_shell():
+    """The running IPython/Jupyter shell, or None. Never imports IPython itself."""
+    mod = sys.modules.get("IPython")
+    if mod is None:
+        return None
     try:
-        from IPython import get_ipython
-        shell = get_ipython()
-        if shell is None:
+        return mod.get_ipython()
+    except Exception:
+        return None
+
+
+_IPY_INPUT_RE = re.compile(r"<ipython-input-(\d+)-")
+
+
+def _cell_map(shell) -> Optional[dict]:
+    """IPython >= 8: compiled-cell filename → In[N]."""
+    return getattr(getattr(shell, "compile", None), "_filename_map", None)
+
+
+def _running_cell(shell) -> Optional[int]:
+    """In[N] of the executing cell: the outermost cell-code frame on the stack.
+    (Not shell.execution_count: newer IPython bumps it to N+1 before the cell runs.)"""
+    fmap = _cell_map(shell)
+    if fmap is None:  # IPython < 8
+        return shell.execution_count
+    cell = None
+    f = sys._getframe(1)
+    while f is not None:
+        n = fmap.get(f.f_code.co_filename)
+        if n is not None:
+            cell = n
+        f = f.f_back
+    return cell
+
+
+def _cell_of(filename: str, shell) -> Optional[int]:
+    """In[N] of the cell whose code lives in `filename`; None if it isn't cell code."""
+    fmap = _cell_map(shell)
+    if fmap is None:
+        # IPython < 8 can't map files to cells: assume the running cell (old behavior)
+        m = _IPY_INPUT_RE.match(filename)
+        return int(m.group(1)) if m else shell.execution_count
+    n = fmap.get(filename)
+    if n is not None:
+        return n
+    if filename.startswith("<"):
+        # <timed exec> (%%time), <string> (exec): compiled on the fly by the running cell
+        return _running_cell(shell)
+    return None  # an imported .py file
+
+
+def _outside_current_cell(filename: Optional[str]) -> bool:
+    """probe_config.cell_only: True if the probe was written outside the running cell
+    (in an earlier cell, or in an imported .py file)."""
+    if not probe_config.cell_only or not filename:
+        return False
+    shell = _ipython_shell()
+    if shell is None:
+        return False
+    try:
+        running = _running_cell(shell)
+        if running is None:  # not inside a cell (e.g. a background thread): can't tell, show
             return False
-        return shell.__class__.__name__ in (
-            "ZMQInteractiveShell",
-            "TerminalInteractiveShell",
-        )
-    except (ImportError, AttributeError):
+        return _cell_of(filename, shell) != running
+    except Exception:
         return False
 
 
-def _get_jupyter_cell_info():
-    """Return (cell_execution_count, cell_source) or None."""
+def _caller_frame(depth: int):
+    """Frame `depth` levels above the function calling this (1 = its caller)."""
     try:
-        from IPython import get_ipython
-        shell = get_ipython()
-        if shell is None:
-            return None
-        exec_count = shell.execution_count
-        raw = shell.history_manager.input_hist_raw
-        cell_source = raw[-1] if raw else None
-        return exec_count, cell_source
-    except Exception:
+        return sys._getframe(depth + 1)
+    except ValueError:
         return None
 
 
 # ─── Source Introspection ────────────────────────────────────────────────────
 
-def _get_call_info(stack_depth: int = 2):
+def _get_call_info(frame):
     """
-    Walk the stack to find caller's location and source line.
-    In Jupyter: returns cell-local line numbers.
-    In scripts:  returns filename:lineno.
+    Caller's location and source line.
+    In Jupyter: [Cell N Lk] — the cell the code was written in, cell-local line.
+    In scripts / imported files: filename:lineno.
     """
-    frame = inspect.currentframe()
-    try:
-        for _ in range(stack_depth):
-            if frame is not None:
-                frame = frame.f_back
-        if frame is None:
-            return "?", ""
+    if frame is None:
+        return "?", ""
 
-        info = inspect.getframeinfo(frame)
-        abs_lineno = info.lineno
-        func = info.function
-        source_line = info.code_context[0].strip() if info.code_context else ""
+    info = inspect.getframeinfo(frame)
+    lineno = info.lineno
+    func = info.function
+    source_line = info.code_context[0].strip() if info.code_context else ""
 
-        # ── Jupyter ──
-        jupyter_info = _get_jupyter_cell_info()
-        if jupyter_info is not None:
-            cell_num, _ = jupyter_info
-            func_str = ""
-            if func not in ("<module>",) and not func.startswith("<cell line"):
-                func_str = f" | {func}()"
-            return f"Cell {cell_num} L{abs_lineno}{func_str}", source_line
+    func_str = ""
+    if func != "<module>" and not func.startswith("<cell line"):
+        func_str = f" | {func}()"
 
-        # ── Script ──
-        filename = os.path.basename(info.filename)
-        func_str = ""
-        if func != "<module>":
-            func_str = f" | {func}()"
-        return f"{filename}:{abs_lineno}{func_str}", source_line
+    # ── Jupyter ──
+    shell = _ipython_shell()
+    if shell is not None:
+        try:
+            cell = _cell_of(info.filename, shell)
+        except Exception:
+            cell = None
+        if cell is not None:
+            return f"Cell {cell} L{lineno}{func_str}", source_line
 
-    finally:
-        del frame
+    # ── Script ──
+    filename = os.path.basename(info.filename)
+    return f"{filename}:{lineno}{func_str}", source_line
 
 
 def _extract_arg_names(source_line: str) -> list[str]:
@@ -590,6 +631,7 @@ class ProbeConfig:
     """Global settings for probe. Modify the singleton `probe_config`."""
 
     enabled: bool = True
+    cell_only: bool = False       # Jupyter: only probes written in the running cell print
     color: bool = True
     show_name: bool = True
     show_type: bool = True        # for non-tensors: (int), (str)
@@ -612,6 +654,24 @@ class ProbeConfig:
 
 # Singleton
 probe_config = ProbeConfig()
+
+
+def configure(**options: Any) -> None:
+    """
+    Set several `probe_config` options in one call.
+
+        pb.configure(cell_only=True)              # Jupyter: only this cell's probes print
+        pb.configure(preview=5, stat_fmt=".2f")
+    """
+    valid = {f.name for f in fields(ProbeConfig)}
+    unknown = sorted(set(options) - valid)
+    if unknown:
+        raise TypeError(
+            f"configure() got unknown option(s): {', '.join(unknown)}. "
+            f"Valid: {', '.join(sorted(valid))}"
+        )
+    for name, value in options.items():
+        setattr(probe_config, name, value)
 
 
 # ─── Main Function ──────────────────────────────────────────────────────────
@@ -663,6 +723,10 @@ def probe(
     if not cfg.enabled:
         return values[0] if len(values) == 1 else values
 
+    frame = _caller_frame(_stack_depth - 1)
+    if frame is not None and _outside_current_cell(frame.f_code.co_filename):
+        return values[0] if len(values) == 1 else values
+
     # Resolve per-call overrides
     _color     = color if color is not None else cfg.color
     _show_time = show_time if show_time is not None else cfg.show_time
@@ -680,7 +744,7 @@ def probe(
     c = _C() if _color else _NO
 
     # Introspect call site
-    location, source_line = _get_call_info(_stack_depth)
+    location, source_line = _get_call_info(frame)
     arg_names = _extract_arg_names(source_line)
 
     # ── Location bracket ──
@@ -761,11 +825,12 @@ def watch(fn=None, *, tag: Optional[str] = None, show_args: bool = True, show_re
 
     def decorator(func):
         _tag = tag or func.__name__
+        _file = getattr(getattr(func, "__code__", None), "co_filename", None)
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             cfg = probe_config
-            if not cfg.enabled:
+            if not cfg.enabled or _outside_current_cell(_file):
                 return func(*args, **kwargs)
 
             _output = cfg.output
@@ -833,7 +898,7 @@ def model_summary(model, tag: str = "MODEL") -> None:
         # [MODEL] Total: 124.44M parameters (473.89 MB)
     """
     cfg = probe_config
-    if not cfg.enabled:
+    if not cfg.enabled or _outside_current_cell(sys._getframe(1).f_code.co_filename):
         return
 
     c = _C() if cfg.color else _NO
@@ -926,7 +991,7 @@ def diff(a, b, names: Optional[tuple] = None, tag: str = "DIFF") -> None:
         probe.diff(my_attn, reference_attn, names=("mine", "ref"))
     """
     cfg = probe_config
-    if not cfg.enabled:
+    if not cfg.enabled or _outside_current_cell(sys._getframe(1).f_code.co_filename):
         return
 
     c = _C() if cfg.color else _NO
@@ -1019,6 +1084,7 @@ def hooks(model, layers: Optional[list] = None, tag: str = "HOOK") -> list:
     """
     cfg = probe_config
     handles = []
+    reg_file = sys._getframe(1).f_code.co_filename  # cell_only: hooks belong to the registering cell
 
     try:
         named_modules = list(model.named_modules())
@@ -1036,7 +1102,7 @@ def hooks(model, layers: Optional[list] = None, tag: str = "HOOK") -> list:
 
         def _make_hook(layer_name):
             def hook_fn(mod, inp, output):
-                if not cfg.enabled:
+                if not cfg.enabled or _outside_current_cell(reg_file):
                     return
                 c = _C() if cfg.color else _NO
                 if _is_tensor(output):
@@ -1059,6 +1125,7 @@ def hooks(model, layers: Optional[list] = None, tag: str = "HOOK") -> list:
 
 # ─── Attach utilities as methods on the probe function ───────────────────────
 
+probe.configure = configure
 probe.watch = watch
 probe.model_summary = model_summary
 probe.diff = diff

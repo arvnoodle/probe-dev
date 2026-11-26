@@ -48,7 +48,7 @@ pb(idx)
 
 ## Works in Jupyter
 
-Line numbers are **cell-local** — `[Cell 3 L5]` means Cell 3, Line 5. Re-run a cell, numbers still make sense.
+Line numbers are **cell-local** — `[Cell 3 L5]` means Cell 3, Line 5. Re-run a cell, numbers still make sense. A `pb()` inside a function points to the cell the function was **defined** in, so `[Cell 2 L4 | forward()]` means line 4 of `In [2]`.
 
 ```python
 # Cell [3]:
@@ -62,6 +62,24 @@ Set output to stdout so it shows in cell output:
 import sys
 from probe_inspect import probe_config
 probe_config.output = sys.stdout
+```
+
+### Only this cell's probes — `cell_only`
+Functions from earlier cells keep their `pb()` calls, so calling `forward()` again floods the output. To silence them:
+```python
+pb.configure(cell_only=True)
+```
+Now only `pb()` calls **written in the running cell** print. Probes inside functions defined in earlier cells, or in imported `.py` files, stay quiet (they still return their value). The same goes for `@pb.watch`, `pb.diff`, `pb.model_summary`, and `pb.hooks` registered in an earlier cell. Turn it back off with `pb.configure(cell_only=False)`. Outside Jupyter/IPython it does nothing.
+
+```python
+# In [2]
+def forward(x):
+    pb(x)              # silent when forward() is called from another cell
+    return x * 2
+
+# In [5]
+out = forward(x)
+pb(out)                # [Cell 5 L2] out: float32 (2, 20) ...   ← the only line printed
 ```
 
 ## Features
@@ -207,8 +225,10 @@ for h in handles: h.remove()  # clean up
 ## Global Config
 
 ```python
-from probe_inspect import probe_config
+pb.configure(cell_only=True, preview=5)   # set several options at once
 
+from probe_inspect import probe_config    # or set them one by one
+probe_config.cell_only = True        # Jupyter: only probes written in the running cell print
 probe_config.show_time = True       # Always show timestamps
 probe_config.color = False           # No ANSI colors (for log files)
 probe_config.show_stats = False      # Hide μ, σ, min, max
@@ -229,6 +249,7 @@ probe_config.output = open("run.log", "a")  # Log to file
 | Option         | Default       | Description                            |
 |----------------|---------------|----------------------------------------|
 | `enabled`      | `True`        | Master on/off switch                   |
+| `cell_only`    | `False`       | Jupyter: only the running cell's probes print |
 | `color`        | `True`        | ANSI terminal colors                   |
 | `show_name`    | `True`        | Variable / expression name             |
 | `show_type`    | `True`        | Type for non-tensors: `(int)`, `(str)` |

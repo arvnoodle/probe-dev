@@ -29,10 +29,10 @@ Usage:
     handles = pb.hooks(model, layers=["attn"])
 """
 
-from .core import probe, probe_config, ProbeConfig, watch, model_summary, diff, hooks
+from .core import probe, probe_config, ProbeConfig, configure, watch, model_summary, diff, hooks
 
 # Short alias — pb is the same function as probe, with all methods attached
 pb = probe
 
-__version__ = "1.3.0"
-__all__ = ["probe", "pb", "probe_config", "ProbeConfig", "watch", "model_summary", "diff", "hooks"]
+__version__ = "1.4.0"
+__all__ = ["probe", "pb", "probe_config", "ProbeConfig", "configure", "watch", "model_summary", "diff", "hooks"]

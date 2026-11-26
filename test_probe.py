@@ -724,3 +724,137 @@ class TestPreview:
         m[:2] = True
         probe(m, preview=3)
         assert preview_line(_capture_to_buffer).strip() == "↳ [True, True, False, ..., False, False, False]"
+
+
+# ─── v1.4.0: configure() + Jupyter cell_only ────────────────────────────────
+
+class TestConfigure:
+    def test_sets_options(self, _capture_to_buffer, monkeypatch):
+        monkeypatch.setattr(probe_config, "preview", probe_config.preview)
+        monkeypatch.setattr(probe_config, "cell_only", probe_config.cell_only)
+        pb.configure(preview=2, cell_only=True)
+        assert probe_config.preview == 2
+        assert probe_config.cell_only is True
+
+    def test_unknown_option_raises(self):
+        with pytest.raises(TypeError, match="jupyter"):
+            pb.configure(jupyter=True)
+
+    def test_cell_only_is_noop_outside_ipython(self, _capture_to_buffer, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        probe(42)
+        assert "42" in last_line(_capture_to_buffer)
+
+
+try:
+    from IPython.core.interactiveshell import InteractiveShell
+except ImportError:  # pragma: no cover
+    InteractiveShell = None
+
+needs_ipython = pytest.mark.skipif(InteractiveShell is None, reason="IPython not installed")
+
+
+def _imported_helper(x):
+    """Lives in a .py file — stands in for a user's model.py."""
+    probe(x, tag="PYFILE")
+    return x
+
+
+@pytest.fixture
+def shell(monkeypatch, tmp_path):
+    monkeypatch.setenv("IPYTHONDIR", str(tmp_path))
+    sh = InteractiveShell.instance()
+    sh.user_ns["helper"] = _imported_helper
+    run_cell(sh, "from probe_inspect import pb")
+    yield sh
+    InteractiveShell.clear_instance()
+
+
+def run_cell(sh, code: str) -> int:
+    """Run code as a real notebook cell; return its In[N] number."""
+    n = sh.execution_count
+    sh.run_cell(code, store_history=True).raise_error()
+    return n
+
+
+DEF_F = "def f(x):\n    pb(x, tag='IN_F')\n    return x"
+
+
+@needs_ipython
+class TestJupyterCells:
+    def test_label_names_defining_cell(self, _capture_to_buffer, shell):
+        a = run_cell(shell, DEF_F)
+        b = run_cell(shell, "f(1)\npb(2, tag='HERE')")
+        out = _capture_to_buffer.getvalue()
+        assert f"[Cell {a} L2 | f() | IN_F]" in out
+        assert f"[Cell {b} L2 | HERE]" in out
+        assert a != b
+
+    def test_imported_file_label(self, _capture_to_buffer, shell):
+        run_cell(shell, "helper(1)")
+        assert "test_probe.py:" in _capture_to_buffer.getvalue()
+
+    def test_default_shows_earlier_cells(self, _capture_to_buffer, shell):
+        run_cell(shell, DEF_F)
+        run_cell(shell, "f(1)")
+        assert "IN_F" in _capture_to_buffer.getvalue()
+
+    def test_cell_only_hides_earlier_cells(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, DEF_F)
+        run_cell(shell, "f(1)\npb(2, tag='HERE')")
+        out = _capture_to_buffer.getvalue()
+        assert "HERE" in out
+        assert "IN_F" not in out
+
+    def test_cell_only_keeps_same_cell_functions(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "def g(x):\n    pb(x, tag='SAME')\ng(1)")
+        assert "SAME" in _capture_to_buffer.getvalue()
+
+    def test_cell_only_hides_imported_files(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "helper(1)")
+        assert "PYFILE" not in _capture_to_buffer.getvalue()
+
+    def test_cell_only_rerun_defining_cell(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, DEF_F + "\nf(1)")
+        assert "IN_F" in _capture_to_buffer.getvalue()
+
+    def test_cell_only_exec_in_cell(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "exec(\"pb(1, tag='EXEC')\")")
+        assert "EXEC" in _capture_to_buffer.getvalue()
+
+    def test_cell_only_returns_value(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "def h(x):\n    return pb(x) * 2")
+        run_cell(shell, "result = h(21)")
+        assert shell.user_ns["result"] == 42
+        assert _capture_to_buffer.getvalue() == ""
+
+    def test_cell_only_watch(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "@pb.watch(tag='OLD')\ndef w(x):\n    return x")
+        run_cell(shell, "w(1)")
+        assert "OLD" not in _capture_to_buffer.getvalue()
+        run_cell(shell, "@pb.watch(tag='NEW')\ndef w2(x):\n    return x\nw2(1)")
+        assert "NEW" in _capture_to_buffer.getvalue()
+
+    def test_cell_only_diff(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "import numpy as np\ndef cmp(a):\n    pb.diff(a, a)")
+        run_cell(shell, "cmp(np.ones(4))")
+        assert "identical" not in _capture_to_buffer.getvalue()
+        run_cell(shell, "pb.diff(np.ones(4), np.ones(4))")
+        assert "identical" in _capture_to_buffer.getvalue()
+
+    @needs_torch
+    def test_cell_only_hooks(self, _capture_to_buffer, shell, monkeypatch):
+        monkeypatch.setattr(probe_config, "cell_only", True)
+        run_cell(shell, "import torch\nm = torch.nn.Sequential(torch.nn.Linear(4, 4))\nhs = pb.hooks(m)")
+        run_cell(shell, "m(torch.ones(2, 4))")
+        assert "output" not in _capture_to_buffer.getvalue()
+        run_cell(shell, "hs2 = pb.hooks(m, tag='NOW')\nm(torch.ones(2, 4))")
+        assert "[NOW | 0] output" in _capture_to_buffer.getvalue()
